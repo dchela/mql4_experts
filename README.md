@@ -1,6 +1,6 @@
-# 🚀 MQL4 Experts Collection (MetaTrader 4) - Part 1
+# 🚀 MQL4 Experts Collection (MetaTrader 4)
 
-Welcome to the first part of our open-source collection of MQL4 Expert Advisors for MetaTrader 4! Here you will find a wide variety of powerful trading robots to enhance your trading experience.
+Welcome to our complete open-source collection of MQL4 Expert Advisors for MetaTrader 4! Here you will find a wide variety of powerful trading robots to enhance your trading experience.
 
 If you find this project useful, please consider starring ⭐, sharing, or donating to support further development!
 

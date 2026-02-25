@@ -11,17 +11,7 @@ If you find this project useful, please consider starring ⭐, sharing, or donat
 If you appreciate this work and would like to support the project or make a contributive gift, you can send your donations to the following address:
 
 **USDT Address (TRC20):**
-`TCFN1ng97DnMNHKrtyWuUUnUeQN3nZChrG`
+TCFN1ng97DnMNHKrtyWuUUnUeQN3nZChrG
 
 ---
 *Note: This is a TRON network (TRC20) address only.*
-
-
----
-
-Each subfolder contains:
-- The expert advisor's source code (`.mq4`)
-- Only relevant screenshot images (no logos, avatars, or generic images)
-- An individual README.md with details and usage
-
-> Made with ❤️ for the trading community. 

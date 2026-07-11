@@ -37,7 +37,7 @@ These Expert Advisors are provided for educational and research purposes. Past p
 
 ## Support this project
 
-If this collection is useful to you, star the repository, or support development via USDT (TRC20): `TCFN1ng97DnMNHKrtyWuUUnUeQN3nZChrG`
+If this collection is useful to you, star the repository, or support development 
 
 ## Author
 

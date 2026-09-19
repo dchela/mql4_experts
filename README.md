@@ -39,6 +39,14 @@ These Expert Advisors are provided for educational and research purposes. Past p
 
 If this collection is useful to you, star the repository, or support development 
 
+## Need something custom?
+
+This repository is a free reference. If you need an Expert Advisor built or fixed, an indicator ported from MQL4 to MQL5, a Telegram signal bot, or a trade copier, I build them to order and deliver the full source code.
+
+- Portfolio: https://ismael-portfolio-liard.vercel.app/en
+- All my work: https://github.com/GeneralTradingSarl
+- Email: general.trading.bot.2025@gmail.com
+
 ## Author
 
-Built and maintained by [Ismael LADJOHOUNLOU](https://github.com/GeneralTradingSarl).
+Curated and maintained by [Ismael LADJOHOUNLOU](https://github.com/GeneralTradingSarl).

@@ -1,0 +1,299 @@
+//@version=6
+// ============================================================================
+// COT Non-Commercial Panel — ES / NQ / GC   (info panel only, no lines)
+// ----------------------------------------------------------------------------
+// Shows the stat Fabio reads on Tradingster's LEGACY COT page:
+//   Non-Commercial (large speculator) longs and shorts, how many were
+//   opened/closed this week, and the net change (= long change - short change).
+//   Example, S&P 500 Consolidated as of 2026-02-17:
+//   longs -44,307 (closed), shorts +28,213 (opened) -> net change -72,520.
+//
+// Verdict : BUYERS in control if net change > 0, SELLERS if < 0.
+// Size    : percentile of this week's |net change| vs. the last N weeks.
+// Data    : CFTC COT, futures only, via TradingView/LibraryCOT/6.
+//           ES -> E-mini S&P (13874A) or S&P 500 Consolidated (13874+)
+//           NQ -> Nasdaq Mini (209742) or NASDAQ-100 Consolidated (20974+)
+//           GC -> Gold COMEX (088691)
+// Timing  : One data point per weekly report (requested on "1D", lookahead OFF).
+//           In realtime a report appears once TradingView ingests the Friday
+//           release (positions as of Tuesday). The panel shows only the latest
+//           report on the last bar.
+// Context only — not an entry signal.
+// ============================================================================
+indicator("COT Non-Commercial Panel — ES / NQ / GC", shorttitle = "COT NC", overlay = true, dynamic_requests = true)
+
+import TradingView/LibraryCOT/6 as cot
+
+// ───────────────────────────── Inputs ─────────────────────────────
+string marketIn = input.string("Auto", "COT market", options = ["Auto", "ES", "NQ", "GC"],
+     tooltip = "Auto maps the chart root (ES/MES, NQ/MNQ, GC/MGC). Choose manually on CFD/index charts (XAUUSD, SPX, NAS100...).")
+bool   useConsol = input.bool(false, "ES / NQ: use Consolidated report (as Fabio)",
+     tooltip = "On: S&P 500 Consolidated (13874+) / NASDAQ-100 Consolidated (20974+). Off: E-mini S&P (13874A) / Nasdaq Mini (209742). If no data loads with this on, turn it off.")
+int    pctLbIn   = input.int(520, "Size percentile lookback (weeks)", minval = 26, maxval = 780, tooltip = "520 weeks = ~10 years.")
+float  extPctIn  = input.float(3.0, "Outlook: 'extended' move since report (%)", minval = 0.5, maxval = 20.0, step = 0.5,
+     tooltip = "Price move since the report date that counts as extended (confirmed trend) or as a reversal against the specs' flow.")
+float  strongIn  = input.float(90.0, "Outlook: 'strong' flow percentile", minval = 50.0, maxval = 100.0,
+     tooltip = "Weekly net change bigger than this percentile of weeks is labelled strong.")
+string tablePos  = input.string("Top right", "Panel position", options = ["Top right", "Bottom right", "Top left", "Bottom left"])
+string textSzIn  = input.string("Small", "Text size", options = ["Small", "Normal", "Large"])
+
+// ───────────────────────────── Market mapping ─────────────────────────────
+string chartRoot = syminfo.root
+string autoMkt = switch chartRoot
+    "ES"  => "ES"
+    "MES" => "ES"
+    "NQ"  => "NQ"
+    "MNQ" => "NQ"
+    "GC"  => "GC"
+    "MGC" => "GC"
+    => ""
+string mkt = marketIn == "Auto" ? autoMkt : marketIn
+string code = switch mkt
+    "ES" => useConsol ? "13874+" : "13874A"
+    "NQ" => useConsol ? "20974+" : "209742"
+    "GC" => "088691"
+    => ""
+string mktName = switch mkt
+    "ES" => useConsol ? "S&P 500 Consolidated" : "E-mini S&P 500"
+    "NQ" => useConsol ? "NASDAQ-100 Consolidated" : "Nasdaq Mini"
+    "GC" => "Gold (COMEX)"
+    => ""
+
+if code == ""
+    runtime.error("COT NC: chart root '" + chartRoot + "' is not ES/MES, NQ/MNQ or GC/MGC. Select the COT market manually in the settings.")
+
+int HIST = pctLbIn + 5
+
+// ───────────────────────────── Data helpers ─────────────────────────────
+// Runs inside the COT symbol's weekly context: rolling window of its last `n` weekly values.
+f_hist(int n) =>
+    var array<float> h = array.new<float>()
+    if not na(close)
+        h.push(close)
+        if h.size() > n
+            h.shift()
+    h
+
+// Requested on "1D": the COT symbol has one bar per report, so the array is still one
+// value per week. ("1W" lagged a full week on historical bars because the COT symbol's
+// weekly bar closes after the chart's Friday session.)
+f_leg(string dir) =>
+    string tid = cot.COTTickerid("Legacy", code, false, "Noncommercial Positions", dir, "All")
+    request.security(tid, "1D", f_hist(HIST))
+
+// Day index (days since epoch) of each bar in the requested context.
+// useTradingDay = true for the chart symbol's daily bars (trading date), false for COT bars.
+f_dayArr(bool useTradingDay, int n) =>
+    var array<int> h = array.new<int>()
+    h.push(int(math.floor((useTradingDay ? time_tradingday : time) / 86400000)))
+    if h.size() > n
+        h.shift()
+    h
+
+// Chart-symbol daily close on (or the last trading day before) `day`.
+f_pxAt(array<float> c, array<int> d, int day) =>
+    float res = na
+    if not na(c) and not na(d) and not na(day)
+        int sz = math.min(c.size(), d.size())
+        if sz > 0
+            for i = sz - 1 to 0
+                if d.get(d.size() - sz + i) <= day
+                    res := c.get(c.size() - sz + i)
+                    break
+    res
+
+// Value `back` weeks ago (0 = latest).
+f_last(array<float> a, int back) =>
+    int sz = na(a) ? 0 : a.size()
+    sz > back ? a.get(sz - 1 - back) : na
+
+// 12345.0 -> "12,345"
+f_comma(float x) =>
+    string out = "–"
+    if not na(x)
+        string s = str.tostring(int(math.round(math.abs(x))))
+        int n = str.length(s)
+        string res = ""
+        for i = 0 to n - 1
+            res := res + str.substring(s, i, i + 1)
+            int rem = n - 1 - i
+            if rem > 0 and rem % 3 == 0
+                res := res + ","
+        out := (x < 0 ? "-" : "") + res
+    out
+
+f_signed(float x) =>
+    na(x) ? "–" : (x > 0 ? "+" : "") + f_comma(x)
+
+// ───────────────────────────── Data ─────────────────────────────
+array<float> ncL = f_leg("Long")
+array<float> ncS = f_leg("Short")
+string tRef    = cot.COTTickerid("Legacy", code, false, "Noncommercial Positions", "Long", "All")
+int    rptTime = request.security(tRef, "1D", time)
+int    wk      = rptTime   // changes once per new report
+
+// Report dates (as-of Tuesdays) and the chart symbol's daily closes, to measure price
+// over the same Tuesday-to-Tuesday window the report covers.
+array<int> rptDays = request.security(tRef, "1D", f_dayArr(false, 5))
+[pxC, pxD] = request.security(syminfo.tickerid, "1D", [f_hist(40), f_dayArr(true, 40)])
+
+var float lng    = na
+var float lngCh  = na
+var float sht    = na
+var float shtCh  = na
+var float net    = na
+var float netCh  = na
+var float netCh4 = na
+var float pct    = na
+var bool  flip   = false
+
+// Recompute only when a new weekly report arrives (or until data first loads).
+if na(wk[1]) or wk != wk[1] or na(net)
+    int szL = na(ncL) ? 0 : ncL.size()
+    int szS = na(ncS) ? 0 : ncS.size()
+    int sz  = math.min(szL, szS)
+    if sz >= 2
+        // Net series aligned on the most recent week.
+        array<float> nets = array.new<float>()
+        for i = 0 to sz - 1
+            nets.push(ncL.get(szL - sz + i) - ncS.get(szS - sz + i))
+        float n0 = nets.get(sz - 1)
+        float n1 = nets.get(sz - 2)
+        lng    := f_last(ncL, 0)
+        lngCh  := lng - f_last(ncL, 1)
+        sht    := f_last(ncS, 0)
+        shtCh  := sht - f_last(ncS, 1)
+        net    := n0
+        netCh  := n0 - n1
+        netCh4 := sz > 4 ? n0 - nets.get(sz - 5) : na
+        flip   := (n0 > 0 and n1 < 0) or (n0 < 0 and n1 > 0)
+        int cnt = 0
+        int tot = 0
+        for i = math.max(1, sz - pctLbIn) to sz - 1
+            tot += 1
+            if math.abs(nets.get(i) - nets.get(i - 1)) <= math.abs(netCh)
+                cnt += 1
+        pct := tot > 0 ? 100.0 * cnt / tot : na
+
+// ───────────────────────────── Verdict ─────────────────────────────
+int    flowSign = na(netCh) ? 0 : netCh > 0 ? 1 : netCh < 0 ? -1 : 0
+string verdict  = flowSign > 0 ? "SPECS NET BUYING" : flowSign < 0 ? "SPECS NET SELLING" : "NO CHANGE"
+color  vCol     = flowSign > 0 ? color.new(#089981, 0) : flowSign < 0 ? color.new(#f23645, 0) : color.new(#787b86, 0)
+string sizeTxt  = na(pct) ? "" : "Bigger than " + str.tostring(pct, "0") + "% of weeks" + (flip ? " · NET FLIP" : "")
+
+// Price over the report week (previous Tuesday -> report Tuesday) and since the report.
+int   rszD   = na(rptDays) ? 0 : rptDays.size()
+int   day0   = rszD >= 1 ? rptDays.get(rszD - 1) : na
+int   day1   = rszD >= 2 ? rptDays.get(rszD - 2) : na
+float px0    = f_pxAt(pxC, pxD, day0)
+float px1    = f_pxAt(pxC, pxD, day1)
+float pxWk   = na(px0) or na(px1) or px1 == 0 ? na : 100.0 * (px0 / px1 - 1.0)
+float pxSnc  = na(px0) or px0 == 0 ? na : 100.0 * (close / px0 - 1.0)
+int   pxSign = na(pxWk) ? 0 : pxWk > 0 ? 1 : pxWk < 0 ? -1 : 0
+
+// Specs flow vs. price in the same week.
+string readTxt = flowSign == 0 or pxSign == 0 ? "" :
+     flowSign > 0 and pxSign < 0 ? "Buying into weakness" :
+     flowSign < 0 and pxSign > 0 ? "Selling into strength" :
+     flowSign > 0 ? "Confirmed: specs + price up" : "Confirmed: specs + price down"
+color readCol = flowSign != 0 and pxSign != 0 and flowSign != pxSign ? color.orange : flowSign > 0 ? #4caf50 : #f23645
+
+f_pctTxt(float x) =>
+    na(x) ? "–" : (x > 0 ? "+" : "") + str.tostring(x, "0.0") + "%"
+
+// ── Outlook (rule-based; transparent default, not backtested) ──
+// Combines: specs flow in the report week, price in the same week, price since the report.
+bool  strong = not na(pct) and pct >= strongIn
+float snc    = na(pxSnc) ? 0.0 : pxSnc
+string outHead = "NEUTRAL"
+string outDet  = "No clear flow / price signal"
+color  outCol  = color.new(#787b86, 0)
+if flowSign < 0 and pxSign < 0
+    outHead := strong ? "BEARISH (strong)" : "BEARISH LEAN"
+    outDet  := snc <= -extPctIn ? "Extended: sell rallies, don't chase" : snc >= extPctIn ? "Price recovering vs flow: watch reversal" : "Specs + price aligned down"
+    outCol  := color.new(#f23645, 0)
+else if flowSign > 0 and pxSign > 0
+    outHead := strong ? "BULLISH (strong)" : "BULLISH LEAN"
+    outDet  := snc >= extPctIn ? "Extended: buy dips, don't chase" : snc <= -extPctIn ? "Price fading vs flow: watch reversal" : "Specs + price aligned up"
+    outCol  := color.new(#089981, 0)
+else if flowSign > 0 and pxSign < 0
+    outHead := snc < 0 ? "FRAGILE" : "CONSTRUCTIVE"
+    outDet  := snc < 0 ? "New spec longs under water: liquidation risk" : "Dip buying holding"
+    outCol  := snc < 0 ? color.new(#ff9800, 0) : color.new(#4caf50, 0)
+else if flowSign < 0 and pxSign > 0
+    outHead := snc > 0 ? "SQUEEZE RISK" : "WEAKENING"
+    outDet  := snc > 0 ? "New spec shorts under water: squeeze risk" : "Selling into strength working"
+    outCol  := snc > 0 ? color.new(#ff9800, 0) : color.new(#f44336, 0)
+if flip
+    outDet := outDet + " · net flip"
+// Report older than 10 days -> likely holiday-delayed release; flag it.
+if not na(rptTime) and timenow - rptTime > 10 * 86400000
+    outDet := "Stale report (>10d) · " + outDet
+
+alertcondition(flowSign != flowSign[1], "COT specs flow changed side", "COT Non-Commercial net flow changed side on {{ticker}}")
+
+// Required output; draws nothing.
+plot(na, "hidden", display = display.none)
+
+// ───────────────────────────── Panel ─────────────────────────────
+string tPos = switch tablePos
+    "Top right"    => position.top_right
+    "Bottom right" => position.bottom_right
+    "Top left"     => position.top_left
+    => position.bottom_left
+string tSz = switch textSzIn
+    "Small" => size.small
+    "Large" => size.large
+    => size.normal
+
+var table tbl = table.new(tPos, 3, 10, bgcolor = color.new(#131722, 0), frame_color = color.new(#787b86, 40), frame_width = 1, border_color = color.new(#787b86, 75), border_width = 1)
+
+f_c(int col, int row, string txt, color tc, color bg = na, string align = text.align_left) =>
+    table.cell(tbl, col, row, txt, text_color = tc, bgcolor = bg, text_size = tSz, text_halign = align)
+
+if barstate.islast
+    string dt = na(rptTime) ? "–" : str.format_time(rptTime, "yyyy-MM-dd", "UTC")
+    color up = #4caf50
+    color dn = #f23645
+
+    f_c(0, 0, "COT · " + mktName, color.white)
+    f_c(1, 0, "Non-Commercial", color.gray)
+    f_c(2, 0, "As of " + dt, color.gray, na, text.align_right)
+
+    f_c(0, 1, "", color.gray)
+    f_c(1, 1, "Open positions", color.gray, na, text.align_right)
+    f_c(2, 1, "This week", color.gray, na, text.align_right)
+
+    f_c(0, 2, "Buyers (longs)", color.white)
+    f_c(1, 2, f_comma(lng), color.white, na, text.align_right)
+    f_c(2, 2, na(lngCh) ? "–" : f_signed(lngCh) + (lngCh >= 0 ? " added" : " closed"), na(lngCh) ? color.gray : lngCh >= 0 ? up : dn, na, text.align_right)
+
+    f_c(0, 3, "Sellers (shorts)", color.white)
+    f_c(1, 3, f_comma(sht), color.white, na, text.align_right)
+    f_c(2, 3, na(shtCh) ? "–" : f_signed(shtCh) + (shtCh >= 0 ? " opened" : " covered"), na(shtCh) ? color.gray : shtCh >= 0 ? dn : up, na, text.align_right)
+
+    f_c(0, 4, "Net", color.white)
+    f_c(1, 4, na(net) ? "–" : f_comma(math.abs(net)) + (net >= 0 ? " long" : " short"), color.white, na, text.align_right)
+    f_c(2, 4, f_signed(netCh), na(netCh) ? color.gray : netCh >= 0 ? up : dn, na, text.align_right)
+
+    f_c(0, 5, "Last 4 weeks (net)", color.gray)
+    f_c(1, 5, "", color.gray)
+    f_c(2, 5, f_signed(netCh4), na(netCh4) ? color.gray : netCh4 >= 0 ? up : dn, na, text.align_right)
+
+    f_c(0, 6, "Specs flow (week)", color.gray)
+    f_c(1, 6, verdict, color.white, vCol, text.align_center)
+    f_c(2, 6, sizeTxt, flip ? color.yellow : color.white, na, text.align_right)
+
+    string d1 = na(day1) ? "–" : str.format_time(day1 * 86400000, "MM-dd", "UTC")
+    string d0 = na(day0) ? "–" : str.format_time(day0 * 86400000, "MM-dd", "UTC")
+    f_c(0, 7, "Price " + d1 + " → " + d0, color.gray)
+    f_c(1, 7, f_pctTxt(pxWk) + (na(px1) or na(px0) ? "" : "  (" + str.tostring(px1, format.mintick) + " → " + str.tostring(px0, format.mintick) + ")"), na(pxWk) ? color.gray : pxWk >= 0 ? up : dn, na, text.align_right)
+    f_c(2, 7, readTxt, readCol, na, text.align_right)
+
+    f_c(0, 8, "Price since report", color.gray)
+    f_c(1, 8, f_pctTxt(pxSnc), na(pxSnc) ? color.gray : pxSnc >= 0 ? up : dn, na, text.align_right)
+    f_c(2, 8, "not in this report yet", color.gray, na, text.align_right)
+
+    f_c(0, 9, "Week outlook", color.white)
+    f_c(1, 9, outHead, color.white, outCol, text.align_center)
+    f_c(2, 9, outDet, color.white, na, text.align_right)

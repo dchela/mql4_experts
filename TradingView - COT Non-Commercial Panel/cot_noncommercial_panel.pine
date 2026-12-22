@@ -14,10 +14,14 @@
 //           ES -> E-mini S&P (13874A) or S&P 500 Consolidated (13874+)
 //           NQ -> Nasdaq Mini (209742) or NASDAQ-100 Consolidated (20974+)
 //           GC -> Gold COMEX (088691)
-// Timing  : One data point per weekly report (requested on "1D", lookahead OFF).
-//           In realtime a report appears once TradingView ingests the Friday
-//           release (positions as of Tuesday). The panel shows only the latest
-//           report on the last bar.
+// Timing  : One data point per report (requested on "1D", lookahead OFF).
+//           Until Dec 2026: Tuesday positions, released Friday (weekly).
+//           From Dec 16, 2026 the CFTC reports twice a week: Monday positions
+//           (released Wednesday) and Wednesday positions (released Friday).
+//           All "week" figures compare the latest report with the most recent
+//           report at least 6 days earlier (Wed->Wed, Mon->Mon), not with the
+//           previous report, so they stay a true weekly change.
+//           The panel shows only the latest report on the last bar.
 // Context only — not an entry signal.
 // ============================================================================
 indicator("COT Non-Commercial Panel — ES / NQ / GC", shorttitle = "COT NC", overlay = true, dynamic_requests = true)
@@ -62,7 +66,8 @@ string mktName = switch mkt
 if code == ""
     runtime.error("COT NC: chart root '" + chartRoot + "' is not ES/MES, NQ/MNQ or GC/MGC. Select the COT market manually in the settings.")
 
-int HIST = pctLbIn + 5
+// Reports kept: weekly history plus headroom for the twice-weekly schedule (Dec 2026 onward).
+int HIST = pctLbIn + 160
 
 // ───────────────────────────── Data helpers ─────────────────────────────
 // Runs inside the COT symbol's weekly context: rolling window of its last `n` weekly values.
@@ -83,11 +88,13 @@ f_leg(string dir) =>
 
 // Day index (days since epoch) of each bar in the requested context.
 // useTradingDay = true for the chart symbol's daily bars (trading date), false for COT bars.
+// Pushes only when `close` exists, so it stays aligned one-to-one with f_hist().
 f_dayArr(bool useTradingDay, int n) =>
     var array<int> h = array.new<int>()
-    h.push(int(math.floor((useTradingDay ? time_tradingday : time) / 86400000)))
-    if h.size() > n
-        h.shift()
+    if not na(close)
+        h.push(int(math.floor((useTradingDay ? time_tradingday : time) / 86400000)))
+        if h.size() > n
+            h.shift()
     h
 
 // Chart-symbol daily close on (or the last trading day before) `day`.
@@ -132,9 +139,9 @@ string tRef    = cot.COTTickerid("Legacy", code, false, "Noncommercial Positions
 int    rptTime = request.security(tRef, "1D", time)
 int    wk      = rptTime   // changes once per new report
 
-// Report dates (as-of Tuesdays) and the chart symbol's daily closes, to measure price
-// over the same Tuesday-to-Tuesday window the report covers.
-array<int> rptDays = request.security(tRef, "1D", f_dayArr(false, 5))
+// Report dates (one per COT report, aligned with ncL/ncS) and the chart symbol's daily
+// closes, to measure price over the same window the weekly change covers.
+array<int> rptDays = request.security(tRef, "1D", f_dayArr(false, HIST))
 [pxC, pxD] = request.security(syminfo.tickerid, "1D", [f_hist(40), f_dayArr(true, 40)])
 
 var float lng    = na
@@ -146,34 +153,56 @@ var float netCh  = na
 var float netCh4 = na
 var float pct    = na
 var bool  flip   = false
+var int   day0   = na   // latest report date (day index)
+var int   day1   = na   // weekly baseline report date (day index)
 
-// Recompute only when a new weekly report arrives (or until data first loads).
+// Recompute only when a new report arrives (or until data first loads).
+// Since Dec 2026 the CFTC reports twice a week (Monday and Wednesday positions), so the
+// "weekly" change compares the latest report with the most recent report at least 6 days
+// earlier (Wed->Wed, Mon->Mon; Tue->Tue before Dec 2026), not with the previous report.
 if na(wk[1]) or wk != wk[1] or na(net)
     int szL = na(ncL) ? 0 : ncL.size()
     int szS = na(ncS) ? 0 : ncS.size()
-    int sz  = math.min(szL, szS)
+    int szD = na(rptDays) ? 0 : rptDays.size()
+    int sz  = math.min(szL, math.min(szS, szD))
     if sz >= 2
-        // Net series aligned on the most recent week.
+        int oL = szL - sz
+        int oS = szS - sz
+        int oD = szD - sz
+        // Net series and dates aligned on the most recent report.
         array<float> nets = array.new<float>()
         for i = 0 to sz - 1
-            nets.push(ncL.get(szL - sz + i) - ncS.get(szS - sz + i))
-        float n0 = nets.get(sz - 1)
-        float n1 = nets.get(sz - 2)
-        lng    := f_last(ncL, 0)
-        lngCh  := lng - f_last(ncL, 1)
-        sht    := f_last(ncS, 0)
-        shtCh  := sht - f_last(ncS, 1)
-        net    := n0
-        netCh  := n0 - n1
-        netCh4 := sz > 4 ? n0 - nets.get(sz - 5) : na
-        flip   := (n0 > 0 and n1 < 0) or (n0 < 0 and n1 > 0)
-        int cnt = 0
-        int tot = 0
-        for i = math.max(1, sz - pctLbIn) to sz - 1
-            tot += 1
-            if math.abs(nets.get(i) - nets.get(i - 1)) <= math.abs(netCh)
-                cnt += 1
-        pct := tot > 0 ? 100.0 * cnt / tot : na
+            nets.push(ncL.get(oL + i) - ncS.get(oS + i))
+        // Weekly-spaced report indices, newest first.
+        array<int> wIdx = array.new<int>()
+        wIdx.push(sz - 1)
+        int p = sz - 2
+        while p >= 0 and wIdx.size() <= pctLbIn + 1
+            if rptDays.get(oD + p) <= rptDays.get(oD + wIdx.last()) - 6
+                wIdx.push(p)
+            p -= 1
+        if wIdx.size() >= 2
+            int k = wIdx.get(0)
+            int j = wIdx.get(1)
+            float n0 = nets.get(k)
+            float n1 = nets.get(j)
+            lng    := ncL.get(oL + k)
+            lngCh  := lng - ncL.get(oL + j)
+            sht    := ncS.get(oS + k)
+            shtCh  := sht - ncS.get(oS + j)
+            net    := n0
+            netCh  := n0 - n1
+            netCh4 := wIdx.size() > 4 ? n0 - nets.get(wIdx.get(4)) : na
+            flip   := (n0 > 0 and n1 < 0) or (n0 < 0 and n1 > 0)
+            day0   := rptDays.get(oD + k)
+            day1   := rptDays.get(oD + j)
+            int cnt = 0
+            int tot = 0
+            for m = 0 to math.min(wIdx.size() - 2, pctLbIn - 1)
+                tot += 1
+                if math.abs(nets.get(wIdx.get(m)) - nets.get(wIdx.get(m + 1))) <= math.abs(netCh)
+                    cnt += 1
+            pct := tot > 0 ? 100.0 * cnt / tot : na
 
 // ───────────────────────────── Verdict ─────────────────────────────
 int    flowSign = na(netCh) ? 0 : netCh > 0 ? 1 : netCh < 0 ? -1 : 0
@@ -181,10 +210,7 @@ string verdict  = flowSign > 0 ? "SPECS NET BUYING" : flowSign < 0 ? "SPECS NET 
 color  vCol     = flowSign > 0 ? color.new(#089981, 0) : flowSign < 0 ? color.new(#f23645, 0) : color.new(#787b86, 0)
 string sizeTxt  = na(pct) ? "" : "Bigger than " + str.tostring(pct, "0") + "% of weeks" + (flip ? " · NET FLIP" : "")
 
-// Price over the report week (previous Tuesday -> report Tuesday) and since the report.
-int   rszD   = na(rptDays) ? 0 : rptDays.size()
-int   day0   = rszD >= 1 ? rptDays.get(rszD - 1) : na
-int   day1   = rszD >= 2 ? rptDays.get(rszD - 2) : na
+// Price over the weekly window (baseline report -> latest report) and since the report.
 float px0    = f_pxAt(pxC, pxD, day0)
 float px1    = f_pxAt(pxC, pxD, day1)
 float pxWk   = na(px0) or na(px1) or px1 == 0 ? na : 100.0 * (px0 / px1 - 1.0)
@@ -226,9 +252,9 @@ else if flowSign < 0 and pxSign > 0
     outCol  := snc > 0 ? color.new(#ff9800, 0) : color.new(#f44336, 0)
 if flip
     outDet := outDet + " · net flip"
-// Report older than 10 days -> likely holiday-delayed release; flag it.
-if not na(rptTime) and timenow - rptTime > 10 * 86400000
-    outDet := "Stale report (>10d) · " + outDet
+// Positions older than 9 days -> likely a holiday-delayed release; flag it.
+if not na(rptTime) and timenow - rptTime > 9 * 86400000
+    outDet := "Stale report (>9d) · " + outDet
 
 alertcondition(flowSign != flowSign[1], "COT specs flow changed side", "COT Non-Commercial net flow changed side on {{ticker}}")
 
@@ -260,9 +286,12 @@ if barstate.islast
     f_c(1, 0, "Non-Commercial", color.gray)
     f_c(2, 0, "As of " + dt, color.gray, na, text.align_right)
 
+    string d1 = na(day1) ? "–" : str.format_time(day1 * 86400000, "MM-dd", "UTC")
+    string d0 = na(day0) ? "–" : str.format_time(day0 * 86400000, "MM-dd", "UTC")
+
     f_c(0, 1, "", color.gray)
     f_c(1, 1, "Open positions", color.gray, na, text.align_right)
-    f_c(2, 1, "This week", color.gray, na, text.align_right)
+    f_c(2, 1, "Week " + d1 + " → " + d0, color.gray, na, text.align_right)
 
     f_c(0, 2, "Buyers (longs)", color.white)
     f_c(1, 2, f_comma(lng), color.white, na, text.align_right)
@@ -284,8 +313,6 @@ if barstate.islast
     f_c(1, 6, verdict, color.white, vCol, text.align_center)
     f_c(2, 6, sizeTxt, flip ? color.yellow : color.white, na, text.align_right)
 
-    string d1 = na(day1) ? "–" : str.format_time(day1 * 86400000, "MM-dd", "UTC")
-    string d0 = na(day0) ? "–" : str.format_time(day0 * 86400000, "MM-dd", "UTC")
     f_c(0, 7, "Price " + d1 + " → " + d0, color.gray)
     f_c(1, 7, f_pctTxt(pxWk) + (na(px1) or na(px0) ? "" : "  (" + str.tostring(px1, format.mintick) + " → " + str.tostring(px0, format.mintick) + ")"), na(pxWk) ? color.gray : pxWk >= 0 ? up : dn, na, text.align_right)
     f_c(2, 7, readTxt, readCol, na, text.align_right)

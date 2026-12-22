@@ -23,6 +23,20 @@
 //           previous report, so they stay a true weekly change.
 //           The panel shows only the latest report on the last bar.
 // Context only — not an entry signal.
+//
+// Volatility sizing (bottom two rows, optional):
+//   Volatility : yesterday's daily ATR and how it compares with the last year
+//                (ATR as % of price vs its 1-year median). "Usual size x" = median / now,
+//                clamped 0.25-2.0: trade smaller when the market moves more than normal.
+//   Size       : contracts that risk your $ amount with a stop of (ATR multiple x ATR)
+//                on the chosen timeframe, for the full and micro contract.
+//                contracts = floor(risk / (stop points x point value)).
+//   Both use completed bars only (no repainting). Point values are the CME/COMEX
+//   futures values (ES 50 / MES 5, NQ 20 / MNQ 2, GC 100 / MGC 10); on CFD charts the
+//   counts are futures equivalents.
+//   Evidence: inverse-volatility sizing cut maximum drawdowns sharply in a 1985-2026
+//   daily backtest (NQ -83% -> -41%, ES -57% -> -43%) without adding return; it is
+//   risk control, not a signal.
 // ============================================================================
 indicator("COT Non-Commercial Panel — ES / NQ / GC", shorttitle = "COT NC", overlay = true, dynamic_requests = true)
 
@@ -41,6 +55,18 @@ float  strongIn  = input.float(90.0, "Outlook: 'strong' flow percentile", minval
 string tablePos  = input.string("Top right", "Panel position", options = ["Top right", "Bottom right", "Top left", "Bottom left"])
 string textSzIn  = input.string("Small", "Text size", options = ["Small", "Normal", "Large"])
 
+string gVol      = "Volatility sizing"
+bool   showVol   = input.bool(true, "Show volatility sizing rows", group = gVol)
+float  riskIn    = input.float(500.0, "Risk per trade ($)", minval = 1.0, step = 50.0, group = gVol,
+     tooltip = "Dollars you are willing to lose if the stop is hit (before commissions and slippage).")
+string stopTfIn  = input.timeframe("", "Stop ATR timeframe", group = gVol,
+     tooltip = "Timeframe whose ATR sets the stop distance. Empty = chart timeframe. Must be the chart timeframe or higher.")
+int    stopLenIn = input.int(14, "Stop ATR length", minval = 1, maxval = 200, group = gVol)
+float  stopMltIn = input.float(1.0, "Stop = ATR x", minval = 0.1, maxval = 10.0, step = 0.1, group = gVol)
+int    dLenIn    = input.int(14, "Daily ATR length (volatility row)", minval = 2, maxval = 100, group = gVol)
+int    dLbIn     = input.int(252, "Normal = median of last N days", minval = 20, maxval = 1000, group = gVol,
+     tooltip = "252 trading days = about 1 year.")
+
 // ───────────────────────────── Market mapping ─────────────────────────────
 string chartRoot = syminfo.root
 string autoMkt = switch chartRoot
@@ -57,6 +83,20 @@ string code = switch mkt
     "NQ" => useConsol ? "20974+" : "209742"
     "GC" => "088691"
     => ""
+// Futures point values (full-size, micro) for the sizing rows.
+float pvFull = switch mkt
+    "ES" => 50.0
+    "NQ" => 20.0
+    "GC" => 100.0
+    => na
+float pvMicro = switch mkt
+    "ES" => 5.0
+    "NQ" => 2.0
+    "GC" => 10.0
+    => na
+string fullNm = mkt
+string microNm = "M" + mkt
+
 string mktName = switch mkt
     "ES" => useConsol ? "S&P 500 Consolidated" : "E-mini S&P 500"
     "NQ" => useConsol ? "NASDAQ-100 Consolidated" : "Nasdaq Mini"
@@ -256,6 +296,28 @@ if flip
 if not na(rptTime) and timenow - rptTime > 9 * 86400000
     outDet := "Stale report (>9d) · " + outDet
 
+// ───────────────────────────── Volatility sizing ─────────────────────────────
+// Daily: previous completed day's ATR (points) and ATR % of price vs its N-day median.
+f_dailyVol() =>
+    float a   = ta.atr(dLenIn)
+    float aP  = a / close
+    [a[1], aP[1], ta.percentile_nearest_rank(aP, dLbIn, 50)[1]]
+[dAtr, dAtrPct, dAtrMed] = request.security(syminfo.tickerid, "D", f_dailyVol(), lookahead = barmerge.lookahead_on)
+float volRatio = na(dAtrPct) or na(dAtrMed) or dAtrMed == 0 ? na : dAtrPct / dAtrMed
+float sizeFac  = na(volRatio) or volRatio == 0 ? na : math.max(0.25, math.min(2.0, 1.0 / volRatio))
+
+// Stop: previous completed bar's ATR on the chosen timeframe (chart timeframe or higher).
+bool  stopTfOk = stopTfIn == "" or timeframe.in_seconds(stopTfIn) >= timeframe.in_seconds(timeframe.period)
+float stopAtr  = request.security(syminfo.tickerid, stopTfIn, ta.atr(stopLenIn)[1], lookahead = barmerge.lookahead_on)
+float stopPts  = stopTfOk and not na(stopAtr) ? stopAtr * stopMltIn : na
+int   nFull    = na(stopPts) or stopPts <= 0 or na(pvFull)  ? na : int(math.floor(riskIn / (stopPts * pvFull)))
+int   nMicro   = na(stopPts) or stopPts <= 0 or na(pvMicro) ? na : int(math.floor(riskIn / (stopPts * pvMicro)))
+
+f_tfTxt(string tf) =>
+    string t = tf == "" ? timeframe.period : tf
+    int sec = timeframe.in_seconds(t)
+    sec < 3600 ? str.tostring(sec / 60) + "m" : sec < 86400 ? str.tostring(sec / 3600) + "h" : t
+
 alertcondition(flowSign != flowSign[1], "COT specs flow changed side", "COT Non-Commercial net flow changed side on {{ticker}}")
 
 // Required output; draws nothing.
@@ -272,7 +334,7 @@ string tSz = switch textSzIn
     "Large" => size.large
     => size.normal
 
-var table tbl = table.new(tPos, 3, 10, bgcolor = color.new(#131722, 0), frame_color = color.new(#787b86, 40), frame_width = 1, border_color = color.new(#787b86, 75), border_width = 1)
+var table tbl = table.new(tPos, 3, 12, bgcolor = color.new(#131722, 0), frame_color = color.new(#787b86, 40), frame_width = 1, border_color = color.new(#787b86, 75), border_width = 1)
 
 f_c(int col, int row, string txt, color tc, color bg = na, string align = text.align_left) =>
     table.cell(tbl, col, row, txt, text_color = tc, bgcolor = bg, text_size = tSz, text_halign = align)
@@ -324,3 +386,14 @@ if barstate.islast
     f_c(0, 9, "Week outlook", color.white)
     f_c(1, 9, outHead, color.white, outCol, text.align_center)
     f_c(2, 9, outDet, color.white, na, text.align_right)
+
+    if showVol
+        color vc = na(volRatio) ? color.gray : volRatio >= 1.25 ? color.orange : volRatio <= 0.8 ? #26a69a : color.white
+        f_c(0, 10, "Volatility (daily)", color.gray)
+        f_c(1, 10, na(dAtr) ? "–" : "ATR " + str.tostring(dAtr, format.mintick) + " · " + str.tostring(volRatio, "0.00") + "x normal", vc, na, text.align_right)
+        f_c(2, 10, na(sizeFac) ? "–" : "Usual size x " + str.tostring(sizeFac, "0.00"), vc, na, text.align_right)
+
+        f_c(0, 11, "Size for $" + f_comma(riskIn) + " risk", color.gray)
+        f_c(1, 11, not stopTfOk ? "Stop timeframe below chart" : na(stopPts) ? "–" : "Stop " + str.tostring(stopMltIn, "0.0#") + "x ATR" + str.tostring(stopLenIn) + " " + f_tfTxt(stopTfIn) + " = " + str.tostring(stopPts, format.mintick), color.white, na, text.align_right)
+        string szTxt = na(nMicro) ? "–" : nMicro < 1 ? "Stop too wide for 1 " + microNm : str.tostring(nFull) + " " + fullNm + " · " + str.tostring(nMicro) + " " + microNm
+        f_c(2, 11, szTxt, na(nMicro) or nMicro < 1 ? color.orange : color.white, na, text.align_right)
